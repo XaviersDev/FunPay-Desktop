@@ -128,6 +128,11 @@ pub struct Ext {
     /// вход через браузер: ключи, которые уже проверили на этой странице, и идёт ли проверка
     pub login_tried: Vec<String>,
     pub login_checking: bool,
+    /// ключи уже добавленных аккаунтов, которые всплыли в окне входа; не сбрасываются при
+    /// загрузке страницы, чтобы из-за одного ключа не перезагружать вход по кругу
+    pub login_rejected: Vec<String>,
+    /// куки funpay.com стираются; страница входа откроется, когда golden_key из них пропадёт
+    pub login_reload_at: Option<u32>,
     pub wall_gen: u64,
     /// интерфейс плагинов: id → (дерево интерфейса, значения полей)
     pub plugin_slots: HashMap<String, (serde_json::Value, serde_json::Value)>,
@@ -2364,11 +2369,11 @@ impl Ui {
         // старые куки из прошлого входа убираем, иначе их примут за новый вход
         match crate::browser::open(&app, "about:blank", &[]) {
             Ok(()) => {
-                crate::browser::forget_funpay();
-                crate::browser::load_tab(0, "https://funpay.com/account/login");
                 self.login_poll = 0;
                 self.ext.login_tried.clear();
+                self.ext.login_rejected.clear();
                 self.ext.login_checking = false;
+                self.restart_login_page();
                 self.st(|s| {
                     s.set_browser_login(true);
                     s.set_login_error("".into());
@@ -2377,6 +2382,15 @@ impl Ui {
             }
             Err(e) => self.st(|s| s.set_login_error(e.into())).unwrap_or(()),
         }
+    }
+
+    /// Стереть куки funpay.com и открыть страницу входа, но только после того, как куки
+    /// действительно стёрлись (в WebView удаление асинхронное: если сразу грузить страницу,
+    /// она уходит со старым ключом и FunPay пускает в прежний аккаунт). Это делает browser_tick.
+    fn restart_login_page(&mut self) {
+        crate::browser::load_tab(0, "about:blank");
+        crate::browser::forget_funpay();
+        self.ext.login_reload_at = Some(self.login_poll);
     }
 
     /// Таймер: положение встроенного браузера и проверка, вошёл ли человек на сайте.
@@ -2394,6 +2408,19 @@ impl Ui {
         crate::browser::sync(&app, show);
         if login {
             self.login_poll += 1;
+            if let Some(at) = self.ext.login_reload_at {
+                let waited = self.login_poll.wrapping_sub(at);
+                let gone = !crate::browser::funpay_cookies().iter().any(|(k, _)| k == "golden_key");
+                if gone || waited >= 30 {
+                    // не дольше ~5 секунд: дальше открываем вход как есть, без новых попыток
+                    self.ext.login_reload_at = None;
+                    self.ext.login_tried.clear();
+                    crate::browser::load_tab(0, "https://funpay.com/account/login");
+                } else if waited % 6 == 0 {
+                    crate::browser::forget_funpay();
+                }
+                return;
+            }
             // Ключ в куках ещё не значит, что вход завершён: при входе с кодом FunPay может выдать его раньше.
             // Поэтому окно не закрываем, а тихо проверяем ключ. Закроется само, когда FunPay его примет.
             if self.login_poll % 6 == 0 && !st.get_browser_loading() && !self.ext.login_checking && !st.get_login_busy() {
@@ -2402,7 +2429,7 @@ impl Ui {
                 }
                 let cookies = crate::browser::funpay_cookies();
                 let gk = cookies.iter().find(|(k, _)| k == "golden_key").map(|(_, v)| v.clone()).unwrap_or_default();
-                if !gk.is_empty() && !self.ext.login_tried.contains(&gk) {
+                if !gk.is_empty() && !self.ext.login_tried.contains(&gk) && !self.ext.login_rejected.contains(&gk) {
                     // При добавлении аккаунта в браузере могла остаться сессия уже добавленного:
                     // если браузер только что запустился, старые куки не успевают стереться до загрузки
                     // страницы входа, и FunPay сразу пускает в текущий аккаунт. Такой ключ не принимаем,
@@ -2412,9 +2439,14 @@ impl Ui {
                         c.golden_key == gk || c.accounts.iter().any(|a| a.golden_key == gk)
                     };
                     if self.ext.adding && known {
+                        // один раз на ключ: если и после этого FunPay пускает в тот же аккаунт,
+                        // больше ничего не перезагружаем, только показываем ошибку
+                        let first = self.ext.login_rejected.is_empty();
+                        self.ext.login_rejected.push(gk.clone());
                         self.ext.login_tried.push(gk);
-                        crate::browser::forget_funpay();
-                        crate::browser::load_tab(0, "https://funpay.com/account/login");
+                        if first {
+                            self.restart_login_page();
+                        }
                         self.st(|s| s.set_login_error("Это уже добавленный аккаунт. Войдите в другой".into()));
                         return;
                     }
@@ -3094,6 +3126,7 @@ impl Ui {
 
     pub fn cancel_add_account(&mut self) {
         self.ext.adding = false;
+        self.ext.login_reload_at = None;
         self.st(|s| {
             s.set_adding_account(false);
             s.set_browser_login(false);

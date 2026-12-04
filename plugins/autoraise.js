@@ -1,6 +1,6 @@
 // @name Авто-поднятие
 // @author FunPay Tools
-// @version 1.0
+// @version 1.1
 // @description Поднимает все ваши лоты сам. Умный режим поднимает ровно тогда, когда FunPay разрешает, по каждой игре отдельно.
 
 var S = {
@@ -44,26 +44,38 @@ function raise(manual) {
     busy = true;
     S.last = Date.now();
     fpt.app.log(manual ? "Поднимаю лоты по кнопке" : "Пора поднимать лоты");
-    var res = fpt.lots.raiseAll();
+    // в умном режиме поднимаем только игры, у которых срок наступил, остальные не трогаем
+    var now = Date.now(), skip = [];
+    if (!manual && S.mode === "smart") {
+        Object.keys(S.next).forEach(function (g) { if (/^\d+$/.test(g) && S.next[g] > now) skip.push(g); });
+    }
+    var res = fpt.lots.raiseAll(skip);
     busy = false;
     if (!res) {
         fpt.app.log("Не получилось поднять лоты: " + (fpt.lastError() || "нет ответа FunPay"));
-        // пробуем снова через 5 минут
-        S.next = { retry: Date.now() + 5 * 60000 };
+        // пробуем снова через 5 минут, сроки остальных игр не теряем
+        S.next.retry = Date.now() + 5 * 60000;
         save();
         render();
         return;
     }
     var raised = 0;
-    S.next = {};
-    S.results = res.map(function (r) {
-        var waitMs = Math.max(30, r.wait || 0) * 1000;
+    var kept = {};
+    skip.forEach(function (g) { kept[g] = S.next[g]; });
+    S.next = kept;
+    var old = {};
+    S.results.forEach(function (r) { if (r.game) old[r.game] = r; });
+    var fresh = res.map(function (r) {
+        // без wait (ошибка раздела, лимит и т.п.) откладываем игру на 20 минут, а не на полминуты
+        var waitMs = r.status === "error" && !r.wait ? 20 * 60000 : Math.max(30, r.wait || 0) * 1000;
         S.next[r.game] = Date.now() + waitMs + 10000;
         if (r.status === "raised") raised++;
         fpt.app.log(r.title + ": " + (r.status === "raised" ? "поднято" : r.status === "wait" ? "FunPay просит подождать, следующая попытка в " + clock(S.next[r.game]) : "ошибка, " + (r.msg || "нет ответа")));
-        return { title: r.title, status: r.status, msg: r.msg, at: Date.now(), next: S.next[r.game] };
+        return { game: r.game, title: r.title, status: r.status, msg: r.msg, at: Date.now(), next: S.next[r.game] };
     });
-    if (!res.length) S.next = { empty: Date.now() + 30 * 60000 };
+    // в списке результатов оставляем и игры, которые в этот раз пропустили
+    S.results = fresh.concat(skip.map(function (g) { return old[g]; }).filter(Boolean));
+    if (!res.length && !skip.length) S.next = { empty: Date.now() + 30 * 60000 };
     save();
     if (raised) {
         fpt.app.log("Подняты лоты: " + plural(raised, "категория", "категории", "категорий"));

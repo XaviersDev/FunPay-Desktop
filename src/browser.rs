@@ -48,12 +48,24 @@ mod imp {
 
     const NO_WV2: &str = "Не получилось открыть браузер: на компьютере нет Microsoft Edge WebView2. Установите его с сайта Microsoft или войдите другим способом.";
 
+    static LOGIN_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
     fn new_view(app: &AppWindow, ctx: &mut WebContext, id: i32) -> Result<WebView, String> {
         use slint::winit_030::WinitWindowAccessor;
+        use wry::WebViewBuilderExtWindows;
         app.window()
             .with_winit_window(|w| {
-                WebViewBuilder::new_with_web_context(ctx)
-                    .with_url("about:blank")
+                let mut b = WebViewBuilder::new_with_web_context(ctx);
+                if id == 0 {
+                    // Окно входа живёт в отдельном приватном профиле: у него свои куки, без сессии
+                    // текущего аккаунта, и они пропадают, когда окно закрывается. Поэтому при
+                    // добавлении аккаунта FunPay не пускает в уже вошедший, и ничего не нужно
+                    // стирать или разлогинивать (выход на сайте убил бы и сессию в приложении).
+                    // Два имени по очереди: прошлое приватное окно точно уже закрыто.
+                    let n = LOGIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2;
+                    b = b.with_incognito(true).with_profile_name(format!("fptlogin{n}"));
+                }
+                b.with_url("about:blank")
                     .with_visible(false)
                     .with_bounds(Rect { position: LogicalPosition::new(0, 0).into(), size: LogicalSize::new(10, 10).into() })
                     .with_document_title_changed_handler(move |t| post(move |u| u.tab_title(id, t)))
@@ -72,10 +84,55 @@ mod imp {
             .ok_or_else(|| "Окно ещё не готово".to_string())?
     }
 
+    // Крейт cookie отрезает у домена ведущую точку (Cookie::domain() для ".funpay.com" отдаёт
+    // "funpay.com"), а wry берёт домен именно оттуда. Поэтому wry не мог ни создать, ни удалить
+    // куку на весь домен ".funpay.com": удалялась и ставилась только кука для "funpay.com".
+    // Кука golden_key, которую FunPay выдал при входе в другой аккаунт, оставалась рядом с нашей,
+    // и сайт открывался под тем аккаунтом. Две точки "..funpay.com" после обрезки дают ".funpay.com",
+    // так удаляем и такие куки. Свои куки кладём только для funpay.com, как и раньше: на весь
+    // домен их нельзя, тогда PHPSESSID сайта уходит и на support.funpay.com, и вход в
+    // поддержку зацикливается (ERR_TOO_MANY_REDIRECTS, потом 429).
+    const MAIN_HOST: &str = "funpay.com";
+
+    fn is_funpay(c: &wry::cookie::Cookie<'_>) -> bool {
+        c.domain().map(|d| d.trim_start_matches('.').ends_with("funpay.com")).unwrap_or(false)
+    }
+
+    /// Удаляет куку в обоих вариантах: для самого домена и для домена с поддоменами.
+    fn delete_both(wv: &WebView, c: &wry::cookie::Cookie<'_>) {
+        let host = c.domain().unwrap_or("funpay.com").trim_start_matches('.').to_string();
+        let path = c.path().unwrap_or("/").to_string();
+        for d in [host.clone(), format!("..{host}")] {
+            let del = wry::cookie::Cookie::build((c.name().to_string(), c.value().to_string()))
+                .domain(d)
+                .path(path.clone())
+                .build();
+            let _ = wv.delete_cookie(&del);
+        }
+    }
+
     fn set_cookies(wv: &WebView, cookies: &[(String, String)]) {
+        if cookies.is_empty() {
+            return;
+        }
+        // Перед тем как положить куки аккаунта, убираем такие же старые. Если в браузере был
+        // другой аккаунт (другой golden_key), убираем все куки FunPay, чтобы от него ничего не осталось.
+        let new_gk = cookies.iter().find(|(k, _)| k == "golden_key").map(|(_, v)| v.as_str());
+        if let Ok(list) = wv.cookies() {
+            let cur: Vec<_> = list.into_iter().filter(|c| is_funpay(c)).collect();
+            let switching = cur.iter().any(|c| c.name() == "golden_key" && Some(c.value()) != new_gk);
+            for c in &cur {
+                // одноимённые куки поддоменов (PHPSESSID на support.funpay.com) не трогаем,
+                // кроме смены аккаунта
+                let main = c.domain().map(|d| d.trim_start_matches('.') == MAIN_HOST).unwrap_or(false);
+                if switching || (main && cookies.iter().any(|(k, _)| k == c.name())) {
+                    delete_both(wv, c);
+                }
+            }
+        }
         for (k, v) in cookies {
             let c = wry::cookie::Cookie::build((k.clone(), v.clone()))
-                .domain(".funpay.com")
+                .domain(MAIN_HOST)
                 .path("/")
                 .secure(true)
                 .http_only(k == "golden_key" || k == "PHPSESSID")
@@ -119,9 +176,21 @@ mod imp {
         Ok(())
     }
 
-    /// Старый вход через браузер: вкладка 0.
+    /// Вход через браузер: вкладка 0, каждый раз новая (новый приватный профиль).
     pub fn open(app: &AppWindow, url: &str, cookies: &[(String, String)]) -> Result<(), String> {
+        close_tab(0);
         open_tab(app, 0, url, cookies)
+    }
+
+    /// Вкладка входа (id 0); у неё свой профиль, поэтому куки берём именно у неё.
+    fn login_view(f: impl FnOnce(&WebView)) {
+        B.with(|b| {
+            if let Some(br) = b.borrow().as_ref() {
+                if let Some(v) = br.views.iter().find(|v| v.id == 0) {
+                    f(&v.wv);
+                }
+            }
+        });
     }
 
     /// Делает вкладку активной (остальные прячем при следующей синхронизации).
@@ -223,30 +292,24 @@ mod imp {
 
     /// Куки funpay.com из браузера (вход через сайт).
     pub fn funpay_cookies() -> Vec<(String, String)> {
-        B.with(|b| {
-            b.borrow()
-                .as_ref()
-                .and_then(|br| br.views.first())
-                .and_then(|v| v.wv.cookies_for_url("https://funpay.com/").ok())
-                .map(|v| v.into_iter().map(|c| (c.name().to_string(), c.value().to_string())).collect())
-                .unwrap_or_default()
-        })
+        let mut out = Vec::new();
+        login_view(|wv| {
+            if let Ok(v) = wv.cookies_for_url("https://funpay.com/") {
+                out = v.into_iter().map(|c| (c.name().to_string(), c.value().to_string())).collect();
+            }
+        });
+        out
     }
 
     static UA: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
-    /// Убирает куки funpay.com из профиля браузера (старый ключ мог остаться с прошлого входа).
+    /// Убирает куки funpay.com из окна входа (только из его приватного профиля; профиль
+    /// мини-браузера с сессией текущего аккаунта не трогаем).
     pub fn forget_funpay() {
-        B.with(|b| {
-            if let Some(br) = b.borrow().as_ref() {
-                if let Some(v) = br.views.first() {
-                    if let Ok(list) = v.wv.cookies() {
-                        for c in list {
-                            if c.domain().map(|d| d.trim_start_matches('.').ends_with("funpay.com")).unwrap_or(false) {
-                                let _ = v.wv.delete_cookie(&c);
-                            }
-                        }
-                    }
+        login_view(|wv| {
+            if let Ok(list) = wv.cookies() {
+                for c in list.iter().filter(|c| is_funpay(c)) {
+                    delete_both(wv, c);
                 }
             }
         });
@@ -286,10 +349,10 @@ mod imp {
     pub fn clear_cookies() {
         B.with(|b| {
             if let Some(br) = b.borrow().as_ref() {
-                if let Some(v) = br.views.first() {
+                for v in &br.views {
                     if let Ok(list) = v.wv.cookies() {
-                        for c in list {
-                            let _ = v.wv.delete_cookie(&c);
+                        for c in &list {
+                            delete_both(&v.wv, c);
                         }
                     }
                 }
