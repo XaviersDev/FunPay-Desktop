@@ -327,7 +327,8 @@ pub fn setup(app: &AppWindow, cfg: Arc<Mutex<config::Config>>, tx: std::sync::mp
         viewer_list: vec![],
         gchat_visible: true,
         toast_n: 0,
-        focused: true,
+        // при автозапуске в трей окно скрыто и фокуса у него нет
+        focused: !std::env::args().any(|a| a == "--background"),
         demo,
         reply: None,
         panes: vec![],

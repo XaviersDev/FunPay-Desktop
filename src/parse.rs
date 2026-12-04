@@ -98,6 +98,20 @@ pub struct ChatItem {
     pub user_msg: u64,
 }
 
+/// Пары (числовой id чата, имя чата вида users-1-2) из списка чатов (атрибут data-name).
+/// Для chat_node в runner FunPay просит передавать именно имя: по числовому id тег не обновляется.
+pub fn bookmark_names(html: &str) -> Vec<(String, String)> {
+    let doc = Html::parse_fragment(html);
+    doc.select(&S_CONTACT)
+        .filter_map(|a| {
+            let v = a.value();
+            let id = v.attr("data-id")?.to_string();
+            let name = v.attr("data-name")?.to_string();
+            if id.is_empty() || name.is_empty() { None } else { Some((id, name)) }
+        })
+        .collect()
+}
+
 pub fn parse_bookmarks(html: &str) -> Vec<ChatItem> {
     let doc = Html::parse_fragment(html);
     let mut out = Vec::new();

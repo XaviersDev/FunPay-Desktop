@@ -13,6 +13,11 @@ export component Field inherits Rectangle {
     in property <bool> multi;
     in property <length> font-size: 14px;
     in property <color> bg: Theme.field;
+    // Enter отправляет (submit), Shift+Enter переносит строку
+    in property <bool> enter-sends;
+    callback submit();
+    // высота текста, чтобы поле могло расти по мере набора
+    out property <length> content-h: ti.preferred-height;
     callback edited();
     height: multi ? 110px : 38px;
     border-radius: 9px;
@@ -59,6 +64,10 @@ export component Field inherits Rectangle {
             }
             if (e.modifiers.control && (e.text == "a" || e.text == "A" || e.text == "ф" || e.text == "Ф")) {
                 ti.select-all();
+                return accept;
+            }
+            if (root.enter-sends && e.text == Key.Return && !e.modifiers.shift && !e.modifiers.control) {
+                root.submit();
                 return accept;
             }
             return reject;

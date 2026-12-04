@@ -412,7 +412,7 @@ impl Support {
             if !cookie.is_empty() {
                 rb = rb.header("Cookie", cookie);
             }
-            rb = rb.header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8");
+            rb = rb.header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8").header("FunPay-Client", crate::fp::CLIENT_HEADER);
             if xhr {
                 rb = rb.header("X-Requested-With", "XMLHttpRequest").header("Accept", "application/json, text/javascript, */*; q=0.01");
             }

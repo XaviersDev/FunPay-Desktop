@@ -2403,6 +2403,21 @@ impl Ui {
                 let cookies = crate::browser::funpay_cookies();
                 let gk = cookies.iter().find(|(k, _)| k == "golden_key").map(|(_, v)| v.clone()).unwrap_or_default();
                 if !gk.is_empty() && !self.ext.login_tried.contains(&gk) {
+                    // При добавлении аккаунта в браузере могла остаться сессия уже добавленного:
+                    // если браузер только что запустился, старые куки не успевают стереться до загрузки
+                    // страницы входа, и FunPay сразу пускает в текущий аккаунт. Такой ключ не принимаем,
+                    // стираем куки ещё раз и снова открываем вход.
+                    let known = {
+                        let c = self.cfg.lock().unwrap();
+                        c.golden_key == gk || c.accounts.iter().any(|a| a.golden_key == gk)
+                    };
+                    if self.ext.adding && known {
+                        self.ext.login_tried.push(gk);
+                        crate::browser::forget_funpay();
+                        crate::browser::load_tab(0, "https://funpay.com/account/login");
+                        self.st(|s| s.set_login_error("Это уже добавленный аккаунт. Войдите в другой".into()));
+                        return;
+                    }
                     self.ext.login_tried.push(gk);
                     self.ext.login_checking = true;
                     self.send(Cmd::LoginCookies { cookies, ua: crate::browser::user_agent() });

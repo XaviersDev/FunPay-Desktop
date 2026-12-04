@@ -103,6 +103,10 @@ pub struct Worker {
     first_poll: bool,
     last_poll: Instant,
     fails: u32,
+    /// бан или нерабочий golden_key: не опрашиваем FunPay до этого момента (или до смены ключа)
+    auth_pause: Option<Instant>,
+    /// сколько раз подряд FunPay не принял вход (разовый сбой не повод молчать 20 минут)
+    auth_fails: u32,
     focused: bool,
     force_poll: bool,
     gchat: GChat,
@@ -130,7 +134,10 @@ impl Worker {
             first_poll: true,
             last_poll: Instant::now() - Duration::from_secs(60),
             fails: 0,
-            focused: true,
+            auth_pause: None,
+            auth_fails: 0,
+            // при автозапуске в трей окна нет, значит и фокуса: опрос раз в 6 секунд, а не в 3
+            focused: !std::env::args().any(|a| a == "--background"),
             force_poll: false,
             gchat: GChat::new(),
             g_active: true,
@@ -290,6 +297,7 @@ impl Worker {
             return;
         }
         let cookies = if for_gk == gk { cookies } else { Default::default() };
+        self.auth_pause = None;
         self.fp = Some(Fp::new(&gk, cookies));
         self.auth_and_announce(false);
     }
@@ -352,6 +360,7 @@ impl Worker {
             Cmd::Login(gk) => {
                 let gk = crate::fp::clean_key(&gk);
                 post(|u| u.login_busy(true));
+                self.auth_pause = None;
                 self.fp = Some(Fp::new(&gk, Default::default()));
                 self.auth_and_announce(true);
             }
@@ -366,6 +375,7 @@ impl Worker {
                 self.open = None;
                 self.known.clear();
                 post(|u| u.login_busy(true));
+                self.auth_pause = None;
                 self.fp = Some(Fp::new(&gk, cookies));
                 self.auth_and_announce(true);
             }
@@ -383,6 +393,7 @@ impl Worker {
                     c.save();
                 }
                 let cookies = list.into_iter().filter(|(k, _)| k != "golden_key").collect();
+                self.auth_pause = None;
                 self.fp = Some(Fp::new(&gk, cookies));
                 self.auth_and_announce_ex(true, true);
             }
@@ -1062,12 +1073,21 @@ impl Worker {
     }
 
     fn interval(&self) -> Duration {
-        let base = if self.focused { 3 } else { 6 };
-        let backoff = if self.fails > 0 { (3u64 << self.fails.min(3)).min(30) } else { base };
-        Duration::from_secs(backoff.max(base))
+        let base = if self.fails == 0 { if self.focused { 3 } else { 6 } } else {
+            // растущая пауза при ошибках: 6, 12, 24... до 5 минут, с небольшим разбросом
+            (3u64 << self.fails.min(7)).min(300) + rand::random::<u64>() % 3
+        };
+        Duration::from_secs(base)
     }
 
     fn tick(&mut self) {
+        if let Some(t) = self.auth_pause {
+            if Instant::now() < t && !self.force_poll {
+                self.gchat_tick(false);
+                return;
+            }
+            self.auth_pause = None;
+        }
         if self.fp.is_some() && (self.force_poll || self.last_poll.elapsed() >= self.interval()) {
             self.force_poll = false;
             self.poll();
@@ -1095,6 +1115,7 @@ impl Worker {
                     post(|u| u.net_error(String::new()));
                 }
                 self.fails = 0;
+                self.auth_fails = 0;
                 if let Some(chats) = chats {
                     self.notify_new(&chats);
                     post(move |u| u.chats_updated(chats));
@@ -1121,6 +1142,15 @@ impl Worker {
             }
             Err(e) => {
                 self.fails += 1;
+                // бан: сразу останавливаем опрос и перепроверяем раз в 20 минут.
+                // ключ не принят или сессия не действует: в первый раз ждём 2 минуты, долгая пауза после повтора
+                if e.contains("заблокирован") {
+                    self.auth_pause = Some(Instant::now() + Duration::from_secs(20 * 60));
+                } else if e.contains("golden_key") || e.contains("сессия не действует") {
+                    self.auth_fails += 1;
+                    let secs = if self.auth_fails >= 2 { 20 * 60 } else { 2 * 60 };
+                    self.auth_pause = Some(Instant::now() + Duration::from_secs(secs));
+                }
                 if self.fails >= 2 || e.contains("golden_key") || e.contains("заблокирован") || e.contains("428") {
                     post(move |u| u.net_error(e));
                 }

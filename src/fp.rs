@@ -8,8 +8,13 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
-/// Метка клиента, которую просит администрация FunPay: уходит кукой в каждом запросе.
+/// Старая метка клиента кукой. Теперь FunPay просит заголовок FunPay-Client (см. CLIENT_HEADER),
+/// а куку больше не отправляем, только вычищаем из сохранённых.
 pub const CLIENT_COOKIE: (&str, &str) = ("fpt_client", "funpay-tools-desktop");
+/// Заголовок FunPay-Client: название и версия программы.
+pub const CLIENT_HEADER: &str = concat!("FunPayToolsDesktop/", env!("CARGO_PKG_VERSION"));
+/// Список чатов целиком (пустой тег) раз в 10 минут, на всякий случай.
+const BOOKMARKS_FULL_EVERY: Duration = Duration::from_secs(10 * 60);
 const FRESH_SESSION_EVERY: Duration = Duration::from_secs(50 * 60);
 pub const NOT_KNOWN: &str = "FunPay не принял golden_key. Проверьте, что скопировали его целиком. Если при входе на сайте FunPay просит код, войдите через браузер: там можно ввести код.";
 const AUTH_TTL: Duration = Duration::from_secs(20 * 60);
@@ -39,6 +44,14 @@ pub struct Fp {
     auth_at: Option<Instant>,
     fresh_at: Option<Instant>,
     pub cookies_dirty: bool,
+    /// runner: тег и последний список чатов; без изменений FunPay объект не присылает
+    bm_tag: String,
+    bm_cache: Option<Vec<ChatItem>>,
+    bm_full_at: Option<Instant>,
+    /// теги chat_node по имени чата (users-1-2)
+    node_tags: BTreeMap<String, String>,
+    /// числовой id чата -> имя (users-1-2) из data-name списка чатов
+    node_names: BTreeMap<String, String>,
 }
 
 /// User-Agent браузера, через который вошли: FunPay видит те же куки с тем же браузером.
@@ -182,6 +195,11 @@ impl Fp {
             auth_at: None,
             fresh_at: None,
             cookies_dirty: false,
+            bm_tag: String::new(),
+            bm_cache: None,
+            bm_full_at: None,
+            node_tags: BTreeMap::new(),
+            node_names: BTreeMap::new(),
         };
         f.reload_proxy();
         f
@@ -254,7 +272,6 @@ impl Fp {
             }
             s.push_str(&format!("; {k}={v}"));
         }
-        s.push_str(&format!("; {}={}", CLIENT_COOKIE.0, CLIENT_COOKIE.1));
         s
     }
 
@@ -288,6 +305,7 @@ impl Fp {
             let mut rb = if post { self.http.post(&url) } else { self.http.get(&url) };
             rb = rb
                 .header("Cookie", self.cookie_header(no_session))
+                .header("FunPay-Client", CLIENT_HEADER)
                 .header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8");
             if xhr {
                 rb = rb
@@ -508,59 +526,101 @@ impl Fp {
         Ok(v)
     }
 
-    pub fn bookmarks(&mut self) -> Result<Vec<ChatItem>, String> {
-        let uid = self.ensure_auth(false).map(|_| self.app.user_id.clone())?;
-        let objects = format!(r#"[{{"type":"chat_bookmarks","id":"{uid}","tag":"00000000","data":false}}]"#);
-        let v = match self.runner(&objects, "false") {
-            Ok(v) => v,
-            Err(_) => {
-                self.ensure_auth(true)?;
-                self.runner(&objects, "false")?
+    /// Тег списка чатов для следующего запроса: сохранённый, либо пустой (нет кэша или пора обновить целиком).
+    fn bm_tag_to_send(&mut self) -> String {
+        let stale = self.bm_full_at.map(|t| t.elapsed() > BOOKMARKS_FULL_EVERY).unwrap_or(true);
+        if self.bm_cache.is_none() || stale { String::new() } else { self.bm_tag.clone() }
+    }
+
+    /// Имя чата для chat_node: users-1-2 из списка чатов, если оно известно, иначе как есть.
+    fn node_key(&self, node: &str) -> String {
+        self.node_names.get(node).cloned().unwrap_or_else(|| node.to_string())
+    }
+
+    /// Тег открытого чата: только для имени вида users-1-2, для числового номера сервер тег не обновляет.
+    fn node_tag(&self, node: &str) -> String {
+        if node.starts_with("users-") { self.node_tags.get(node).cloned().unwrap_or_default() } else { String::new() }
+    }
+
+    /// Разбор chat_bookmarks из ответа runner: Some(список), если пришёл новый; None, если без изменений.
+    /// Err, если список недоступен в этой сессии (data: false).
+    fn take_bookmarks(&mut self, v: &serde_json::Value, uid: &str, sent_full: bool) -> Result<Option<Vec<ChatItem>>, String> {
+        let Some(arr) = v.get("objects").and_then(|o| o.as_array()) else { return Ok(None) };
+        for o in arr {
+            if o.get("type").and_then(|t| t.as_str()) != Some("chat_bookmarks") { continue; }
+            let id = o.get("id").map(|i| i.as_str().map(|x| x.to_string()).unwrap_or_else(|| i.to_string())).unwrap_or_default();
+            if id != uid { continue; }
+            if o.get("data").map(|d| d == &serde_json::Value::Bool(false)).unwrap_or(false) {
+                self.bm_tag.clear();
+                self.bm_cache = None;
+                self.auth_at = None;
+                return Err("FunPay: список чатов недоступен, сессия не действует".into());
             }
-        };
-        let mut out = Vec::new();
-        if let Some(objs) = v.get("objects").and_then(|o| o.as_array()) {
-            for o in objs {
-                if o.get("type").and_then(|t| t.as_str()) == Some("chat_bookmarks") {
-                    if let Some(html) = o.pointer("/data/html").and_then(|h| h.as_str()) {
-                        out = parse::parse_bookmarks(html);
-                    }
+            if let Some(html) = o.pointer("/data/html").and_then(|h| h.as_str()) {
+                let list = parse::parse_bookmarks(html);
+                for (id, name) in parse::bookmark_names(html) {
+                    self.node_names.insert(id, name);
                 }
+                self.bm_tag = o.get("tag").and_then(|t| t.as_str()).unwrap_or("").to_string();
+                self.bm_cache = Some(list.clone());
+                if sent_full { self.bm_full_at = Some(Instant::now()); }
+                return Ok(Some(list));
             }
         }
-        Ok(out)
+        Ok(None)
+    }
+
+    /// runner с одним повтором, только если FunPay отклонил csrf (тогда runner сбрасывает auth_at).
+    /// При сетевых ошибках и 5xx не повторяем и главную не грузим: паузу делает вызывающий.
+    fn runner_csrf_retry(&mut self, objects: &str, request: &str) -> Result<serde_json::Value, String> {
+        match self.runner(objects, request) {
+            Ok(v) => Ok(v),
+            Err(e) if self.auth_at.is_none() => {
+                let _ = e;
+                self.ensure_auth(true)?;
+                self.runner(objects, request)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn bookmarks(&mut self) -> Result<Vec<ChatItem>, String> {
+        let uid = self.ensure_auth(false).map(|_| self.app.user_id.clone())?;
+        let tag = self.bm_tag_to_send();
+        let objects = format!(r#"[{{"type":"chat_bookmarks","id":"{uid}","tag":"{tag}","data":false}}]"#);
+        let v = self.runner_csrf_retry(&objects, "false")?;
+        match self.take_bookmarks(&v, &uid, tag.is_empty())? {
+            Some(list) => Ok(list),
+            None => Ok(self.bm_cache.clone().unwrap_or_default()),
+        }
     }
 
     /// Один запрос runner, как делает сам сайт: список чатов + новые сообщения открытого чата.
     pub fn poll(&mut self, open: Option<(&str, u64)>, ctx: &mut AuthorCtx) -> Result<(Option<Vec<ChatItem>>, Option<Vec<Message>>), String> {
         self.ensure_auth(false)?;
         let uid = self.app.user_id.clone();
-        let mut objs = vec![format!(r#"{{"type":"chat_bookmarks","id":"{uid}","tag":"00000000","data":false}}"#)];
-        if let Some((node, last)) = open {
-            let last = if last == 0 { -1i64 } else { last as i64 };
+        let bm_tag = self.bm_tag_to_send();
+        let mut objs = vec![format!(r#"{{"type":"chat_bookmarks","id":"{uid}","tag":"{bm_tag}","data":false}}"#)];
+        let open_key = open.map(|(node, _)| self.node_key(node));
+        if let (Some((_, last)), Some(node)) = (open, open_key.as_deref()) {
+            let tag = self.node_tag(node);
             objs.push(format!(
-                r#"{{"type":"chat_node","id":"{node}","tag":"00000000","data":{{"node":"{node}","last_message":{last},"content":""}}}}"#
+                r#"{{"type":"chat_node","id":"{node}","tag":"{tag}","data":{{"node":"{node}","last_message":{last},"content":""}}}}"#
             ));
         }
         let objects = format!("[{}]", objs.join(","));
-        let v = match self.runner(&objects, "false") {
-            Ok(v) => v,
-            Err(_) => {
-                self.ensure_auth(true)?;
-                self.runner(&objects, "false")?
-            }
-        };
-        let mut chats = None;
+        let v = self.runner_csrf_retry(&objects, "false")?;
+        let chats = self.take_bookmarks(&v, &uid, bm_tag.is_empty())?;
         let mut msgs = None;
         if let Some(arr) = v.get("objects").and_then(|o| o.as_array()) {
             for o in arr {
                 match o.get("type").and_then(|t| t.as_str()) {
-                    Some("chat_bookmarks") => {
-                        if let Some(html) = o.pointer("/data/html").and_then(|h| h.as_str()) {
-                            chats = Some(parse::parse_bookmarks(html));
-                        }
-                    }
                     Some("chat_node") => {
+                        if let (Some(node), Some(t)) = (open_key.as_deref(), o.get("tag").and_then(|t| t.as_str())) {
+                            if node.starts_with("users-") && o.get("data").map(|d| d.is_object()).unwrap_or(false) {
+                                self.node_tags.insert(node.to_string(), t.to_string());
+                            }
+                        }
                         if let Some(m) = o.pointer("/data/messages") {
                             let mut list = parse::parse_messages_json(m, ctx, now_msk());
                             if let Some((_, last)) = open {
@@ -600,15 +660,23 @@ impl Fp {
 
     /// Новые сообщения после last_id через runner (заодно отмечает чат прочитанным).
     pub fn poll_node(&mut self, node: &str, last_id: u64, ctx: &mut AuthorCtx) -> Result<Vec<Message>, String> {
-        let last = if last_id == 0 { -1i64 } else { last_id as i64 };
+        let last = last_id as i64;
+        let key = self.node_key(node);
+        let node = key.as_str();
+        let tag = self.node_tag(node);
         let objects = format!(
-            r#"[{{"type":"chat_node","id":"{node}","tag":"00000000","data":{{"node":"{node}","last_message":{last},"content":""}}}}]"#
+            r#"[{{"type":"chat_node","id":"{node}","tag":"{tag}","data":{{"node":"{node}","last_message":{last},"content":""}}}}]"#
         );
         let v = self.runner(&objects, "false")?;
         let mut out = Vec::new();
         if let Some(objs) = v.get("objects").and_then(|o| o.as_array()) {
             for o in objs {
                 if o.get("type").and_then(|t| t.as_str()) == Some("chat_node") {
+                    if let (Some(t), true) = (o.get("tag").and_then(|t| t.as_str()), node.starts_with("users-")) {
+                        if o.get("data").map(|d| d.is_object()).unwrap_or(false) {
+                            self.node_tags.insert(node.to_string(), t.to_string());
+                        }
+                    }
                     if let Some(m) = o.pointer("/data/messages") {
                         out = parse::parse_messages_json(m, ctx, now_msk());
                     }
@@ -629,13 +697,7 @@ impl Fp {
             None => data["content"] = serde_json::Value::String(text.to_string()),
         }
         let request = serde_json::json!({ "action": "chat_message", "data": data }).to_string();
-        let v = match self.runner("[]", &request) {
-            Ok(v) => v,
-            Err(_) => {
-                self.ensure_auth(true)?;
-                self.runner("[]", &request)?
-            }
-        };
+        let v = self.runner_csrf_retry("[]", &request)?;
         match runner_send_error(&v) {
             Some(e) => {
                 let s = v.to_string();
@@ -773,7 +835,7 @@ impl Fp {
 
     /// Пометить чат прочитанным: открыть его в runner с last_message = -1.
     pub fn mark_read(&mut self, node: &str) -> Result<(), String> {
-        let objects = format!(r#"[{{"type":"chat_node","id":"{node}","tag":"00000000","data":{{"node":"{node}","last_message":-1,"content":""}}}}]"#);
+        let objects = format!(r#"[{{"type":"chat_node","id":"{node}","tag":"","data":{{"node":"{node}","last_message":0,"content":""}}}}]"#);
         self.runner(&objects, "false").map(|_| ())
     }
 
@@ -970,9 +1032,10 @@ impl Fp {
         self.app.username.clone()
     }
 
-    /// Поднять все свои лоты. Логика как в FunPay Cardinal и мобильном приложении:
+    /// Поднять свои лоты. Логика как в FunPay Cardinal и мобильном приложении:
     /// для каждой игры один запрос lots/raise с game_id, node_id и всеми node_ids[].
-    pub fn raise_lots(&mut self) -> Result<Vec<RaiseResult>, String> {
+    /// skip: игры, у которых срок поднятия ещё не наступил, их не трогаем.
+    pub fn raise_lots(&mut self, skip: &[String]) -> Result<Vec<RaiseResult>, String> {
         self.ensure_auth(false)?;
         let uid = self.app.user_id.clone();
         let r = self.request(false, &format!("https://funpay.com/users/{uid}/"), Body::None, false)?;
@@ -1009,6 +1072,9 @@ impl Fp {
         }
         let mut out = Vec::new();
         for (game, title, nodes) in games {
+            if skip.iter().any(|g| g == &game) {
+                continue;
+            }
             let mut form = vec![("game_id".to_string(), game.clone()), ("node_id".to_string(), nodes[0].clone())];
             for n in &nodes {
                 form.push(("node_ids[]".to_string(), n.clone()));
@@ -1323,7 +1389,8 @@ mod tests {
         let h = fp.cookie_header(false);
         assert!(h.starts_with("golden_key=KEY"));
         assert!(h.contains("PHPSESSID=abc"));
-        assert!(h.contains("fpt_client=funpay-tools-desktop"));
+        assert!(!h.contains("fpt_client"));
+        assert!(CLIENT_HEADER.starts_with("FunPayToolsDesktop/"));
         assert!(!fp.cookie_header(true).contains("PHPSESSID"));
     }
 }

@@ -678,7 +678,36 @@ export component ChatPane inherits Rectangle {
     changed sel-chat => {
         St.msel-on = false;
         St.msel-drag = false;
+        // переход между чатами как в Telegram Desktop: ленту прячем на долю секунды, пока новый чат
+        // встаёт в низ, и показываем уже на месте коротким проявлением с подъёмом на пару пикселей
+        root.switching = true;
+        root.scroll-bottom();
     }
+    property <bool> switching;
+    sw-timer := Timer {
+        interval: 60ms;
+        running: root.switching && !St.msgs-loading;
+        triggered => {
+            root.scroll-bottom();
+            root.switching = false;
+        }
+    }
+    // если загрузка затянулась, не держим пустую ленту дольше полсекунды
+    sw-limit := Timer {
+        interval: 500ms;
+        running: root.switching;
+        triggered => { root.switching = false; }
+    }
+    states [
+        chat-switch when root.switching: {
+            sv.opacity: 0;
+            sv.y: 8px;
+            out {
+                animate sv.opacity { duration: 140ms; easing: ease-out; }
+                animate sv.y { duration: 180ms; easing: cubic-bezier(0.2, 0.9, 0.25, 1.0); }
+            }
+        }
+    ]
     in-out property <bool> stick: true;
     property <length> anchor;
     property <bool> keep-anchor;

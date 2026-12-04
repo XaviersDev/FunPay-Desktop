@@ -211,7 +211,8 @@ component Composer inherits Rectangle {
     in property <string> placeholder: "Написать в поддержку…";
     callback send(string);
     property <string> draft;
-    height: max(56px, min(180px, inp.preferred-height + 18px));
+    // поле растёт по мере набора, как в Telegram Desktop, но не выше 160 пикселей
+    height: inp.height + 18px;
     background: Theme.panel;
     Rectangle { height: 1px; y: 0; background: Theme.line; }
     HorizontalLayout {
@@ -234,9 +235,15 @@ component Composer inherits Rectangle {
         inp := Field {
             horizontal-stretch: 1;
             multi: true;
-            height: max(38px, min(160px, self.preferred-height));
+            enter-sends: true;
+            height: max(38px, min(160px, self.content-h + 18px));
             placeholder: root.placeholder;
             text <=> root.draft;
+            submit => {
+                if (root.draft != "" && !St.sup-busy) {
+                    root.send(root.draft);
+                }
+            }
         }
         VerticalLayout {
             alignment: end;

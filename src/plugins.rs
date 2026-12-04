@@ -944,7 +944,14 @@ fn call(id: &str, name: &str, a: &[Value]) -> Result<Value, String> {
             let (lid, node) = (s(a, 0), s(a, 1));
             with_fp(|fp| fp.lot_copy(&lid, &node).map(|_| Value::Bool(true)))
         }
-        "lots.raiseAll" => with_fp(|fp| fp.raise_lots().map(|r| json!(r))),
+        "lots.raiseAll" => {
+            // необязательный аргумент: список игр, которые пока не трогать (их срок ещё не наступил)
+            let skip: Vec<String> = match a.first() {
+                Some(Value::Array(v)) => v.iter().map(|x| x.as_str().map(|s| s.to_string()).unwrap_or_else(|| x.to_string())).collect(),
+                _ => Vec::new(),
+            };
+            with_fp(|fp| fp.raise_lots(&skip).map(|r| json!(r)))
+        }
 
         // --- профиль и аккаунт
         "users.getProfile" => with_fp(|fp| {
