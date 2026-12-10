@@ -139,7 +139,7 @@ fn dec(s: &str) -> String {
 pub fn check(url: &str) -> Result<String, String> {
     let c = crate::fp::client_with(12, false, Some(url))?;
     let t = Instant::now();
-    let r = c.get("https://funpay.com/").send().map_err(|e| human(&e))?;
+    let r = c.get("https://funpay.com/").header("FunPay-Client", crate::fp::CLIENT_HEADER).send().map_err(|e| human(&e))?;
     let ms = t.elapsed().as_millis();
     if r.status().as_u16() >= 500 || r.status().as_u16() == 407 {
         return Err(if r.status().as_u16() == 407 { "Прокси просит логин и пароль".into() } else { format!("FunPay через прокси ответил {}", r.status()) });

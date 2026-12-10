@@ -1242,6 +1242,46 @@ fn image_bytes(id: &str, img: &str) -> Result<(Vec<u8>, String, String), String>
 
 // ---------------------------------------------------------------- события из переписки
 
+/// Лента событий работает: оплату, подтверждение и возврат плагины получают из неё,
+/// а не из служебных сообщений в чатах.
+static FEED_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_feed_active(on: bool) {
+    FEED_ACTIVE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// События заказов из ленты (/api/events/get) → onNewOrder, onOrderConfirmed, onOrderRefunded.
+/// Актуальный статус и покупатель из /api/orders/get. Ошибка: ленту дочитают позже с того же курсора.
+pub fn order_events(fp: &mut Fp, events: Vec<Value>) -> Result<(), String> {
+    if !any_running() {
+        return Ok(());
+    }
+    let uids: Vec<String> = events.iter().filter_map(|e| e.pointer("/order/order_uid").and_then(|u| u.as_str()).map(String::from)).collect();
+    let orders = fp.orders_api(&uids)?;
+    for e in &events {
+        let ty = e.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let uid = e.pointer("/order/order_uid").and_then(|u| u.as_str()).unwrap_or("");
+        let Some(o) = orders.get(uid) else { continue };
+        let ev = match ty {
+            "order.paid" if o.get("status").and_then(|s| s.as_str()) == Some("paid") => "onNewOrder",
+            "order.closed" => "onOrderConfirmed",
+            "order.refunded" | "order.partially_refunded" => "onOrderRefunded",
+            _ => continue,
+        };
+        let i_am_buyer = o.get("role").and_then(|r| r.as_str()) == Some("buyer");
+        let buyer = o.pointer("/buyer/name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+        let node = o.pointer("/chat/node_name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+        let chat_id = fp.chat_id_by_name(&node).unwrap_or(node);
+        let text = match ev {
+            "onNewOrder" => format!("Покупатель {buyer} оплатил заказ #{uid}."),
+            "onOrderConfirmed" => format!("Покупатель {buyer} подтвердил успешное выполнение заказа #{uid}."),
+            _ => format!("Продавец вернул деньги покупателю {buyer} по заказу #{uid}."),
+        };
+        emit(ev, json!({ "orderId": uid, "chatId": chat_id, "buyerName": buyer, "text": text, "iAmBuyer": i_am_buyer, "messageId": Value::Null }));
+    }
+    Ok(())
+}
+
 /// Чаты, где появились новые сообщения: (чат, прошлый id последнего сообщения).
 /// Достаём новые сообщения и раздаём события плагинам. Работает в своём потоке.
 pub fn chats_changed(list: Vec<(crate::parse::ChatItem, u64)>) {
@@ -1264,6 +1304,10 @@ pub fn chats_changed(list: Vec<(crate::parse::ChatItem, u64)>) {
                 data["chatName"] = Value::String(chat.name.clone());
                 emit("onNewMessage", data);
                 if let Some((ev, order, buyer)) = system_event(&m.text) {
+                    // оплату, подтверждение и возврат при работающей ленте событий берём из неё
+                    if FEED_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) && ev != "onNewReview" {
+                        continue;
+                    }
                     let i_am_buyer = !my_name.is_empty() && buyer.eq_ignore_ascii_case(&my_name);
                     emit(
                         ev,

@@ -77,8 +77,10 @@ struct Open {
     first_id: u64,
     has_older: bool,
     peer_id: String,
+    peer_status: String,
+    /// панель чата для runner ("Смотрит лот")
+    panel: crate::parse::ChatPanel,
     ctx: AuthorCtx,
-    page_at: Instant,
 }
 
 /// Действия центра поддержки FunPay
@@ -103,10 +105,6 @@ pub struct Worker {
     first_poll: bool,
     last_poll: Instant,
     fails: u32,
-    /// бан или нерабочий golden_key: не опрашиваем FunPay до этого момента (или до смены ключа)
-    auth_pause: Option<Instant>,
-    /// сколько раз подряд FunPay не принял вход (разовый сбой не повод молчать 20 минут)
-    auth_fails: u32,
     focused: bool,
     force_poll: bool,
     gchat: GChat,
@@ -134,8 +132,6 @@ impl Worker {
             first_poll: true,
             last_poll: Instant::now() - Duration::from_secs(60),
             fails: 0,
-            auth_pause: None,
-            auth_fails: 0,
             // при автозапуске в трей окна нет, значит и фокуса: опрос раз в 6 секунд, а не в 3
             focused: !std::env::args().any(|a| a == "--background"),
             force_poll: false,
@@ -297,7 +293,6 @@ impl Worker {
             return;
         }
         let cookies = if for_gk == gk { cookies } else { Default::default() };
-        self.auth_pause = None;
         self.fp = Some(Fp::new(&gk, cookies));
         self.auth_and_announce(false);
     }
@@ -360,7 +355,7 @@ impl Worker {
             Cmd::Login(gk) => {
                 let gk = crate::fp::clean_key(&gk);
                 post(|u| u.login_busy(true));
-                self.auth_pause = None;
+                crate::fp::clear_pause(&gk);
                 self.fp = Some(Fp::new(&gk, Default::default()));
                 self.auth_and_announce(true);
             }
@@ -375,7 +370,7 @@ impl Worker {
                 self.open = None;
                 self.known.clear();
                 post(|u| u.login_busy(true));
-                self.auth_pause = None;
+                crate::fp::clear_pause(&gk);
                 self.fp = Some(Fp::new(&gk, cookies));
                 self.auth_and_announce(true);
             }
@@ -393,7 +388,7 @@ impl Worker {
                     c.save();
                 }
                 let cookies = list.into_iter().filter(|(k, _)| k != "golden_key").collect();
-                self.auth_pause = None;
+                crate::fp::clear_pause(&gk);
                 self.fp = Some(Fp::new(&gk, cookies));
                 self.auth_and_announce_ex(true, true);
             }
@@ -440,7 +435,10 @@ impl Worker {
             }
             Cmd::SendTo { id, chat, text } => {
                 let res = match self.fp.as_mut() {
-                    Some(fp) => fp.send_message(&chat, &text, None),
+                    Some(fp) => match crate::fp::paused(&fp.gk) {
+                        Some(r) => Err(format!("Аккаунт на паузе: {r}")),
+                        None => fp.send_message(&chat, &text, None),
+                    },
                     None => Err("Нет входа в аккаунт".into()),
                 };
                 self.save_cookies();
@@ -582,6 +580,10 @@ impl Worker {
             Cmd::SendImage { local, path } => self.send_image(local, path),
             Cmd::UploadAvatar(png) => self.upload_avatar(png),
             Cmd::Refresh => {
+                // кнопка "Обновить": перепроверить аккаунт сразу, не дожидаясь конца паузы
+                if let Some(fp) = self.fp.as_ref() {
+                    crate::fp::clear_pause(&fp.gk);
+                }
                 if let Some(o) = &self.open {
                     let (id, kind, gen) = (o.id.clone(), o.kind, o.gen);
                     self.open_chat(id, kind, gen);
@@ -616,8 +618,9 @@ impl Worker {
                 first_id: 0,
                 has_older: false,
                 peer_id: String::new(),
+                peer_status: String::new(),
+                panel: Default::default(),
                 ctx: AuthorCtx::default(),
-                page_at: Instant::now(),
             });
             self.g_since = 0;
             self.g_seen.clear();
@@ -632,6 +635,7 @@ impl Worker {
         let mut opened = OpenedChat { gen, ..Default::default() };
         let mut hist_node = id.clone();
         let mut has_older = true;
+        let mut panel = crate::parse::ChatPanel::default();
         let res: Result<Vec<Message>, String> = if kind == 0 {
             match fp.chat_page(&id, &mut ctx) {
                 Ok(page) => {
@@ -644,6 +648,7 @@ impl Worker {
                     opened.peer_avatar = page.peer_avatar.clone();
                     opened.lot_name = page.lot_name.clone();
                     opened.lot_url = page.lot_url.clone();
+                    panel = page.panel.clone();
                     let mut msgs = page.messages;
                     if msgs.is_empty() {
                         if let Ok((m, more, _)) = fp.history(&hist_node, None, &mut ctx) {
@@ -680,8 +685,9 @@ impl Worker {
                     first_id,
                     has_older,
                     peer_id: opened.peer_id.clone(),
+                    peer_status: opened.peer_status.clone(),
+                    panel,
                     ctx,
-                    page_at: Instant::now(),
                 });
                 opened.msgs = msgs;
                 opened.has_older = has_older;
@@ -1081,12 +1087,10 @@ impl Worker {
     }
 
     fn tick(&mut self) {
-        if let Some(t) = self.auth_pause {
-            if Instant::now() < t && !self.force_poll {
-                self.gchat_tick(false);
-                return;
-            }
-            self.auth_pause = None;
+        // бан или нерабочий ключ: до конца паузы на FunPay не ходим (окно, отправка и фокус её не снимают)
+        if self.fp.as_ref().map(|f| crate::fp::paused(&f.gk).is_some()).unwrap_or(false) {
+            self.gchat_tick(false);
+            return;
         }
         if self.fp.is_some() && (self.force_poll || self.last_poll.elapsed() >= self.interval()) {
             self.force_poll = false;
@@ -1097,30 +1101,44 @@ impl Worker {
 
     fn poll(&mut self) {
         self.last_poll = Instant::now();
-        let open_q = self.open.as_ref().filter(|o| is_fp_chat(o.kind)).map(|o| (o.id.clone(), o.last_id, o.gen));
+        // открытый чат опрашиваем по имени (users-1-2, flood, game-…), а не по номеру
+        let open_q = self
+            .open
+            .as_ref()
+            .filter(|o| is_fp_chat(o.kind))
+            .map(|o| (if o.hist_node.is_empty() { o.id.clone() } else { o.hist_node.clone() }, o.last_id, o.gen));
         let fp = self.fp.as_mut().unwrap();
+        // события заказов нужны только запущенным плагинам
+        fp.events_on = crate::plugins::any_running();
         let mut ctx = self.open.as_mut().map(|o| std::mem::take(&mut o.ctx)).unwrap_or_default();
-        let mut res = fp.poll(open_q.as_ref().map(|(n, l, _)| (n.as_str(), *l)), &mut ctx);
-        if res.is_err() && open_q.is_some() {
-            // открытый чат мог сломать запрос: список чатов всё равно обновим
-            res = fp.poll(None, &mut ctx);
-        }
+        let mut panel = self.open.as_ref().filter(|o| o.kind == 0).map(|o| o.panel.clone());
+        let res = fp.poll(open_q.as_ref().map(|(n, l, _)| (n.as_str(), *l)), panel.as_mut(), &mut ctx);
         if let Some(o) = self.open.as_mut() {
             o.ctx = ctx;
+            if let Some(p) = panel {
+                o.panel = p;
+            }
         }
         self.save_cookies();
         match res {
-            Ok((chats, msgs)) => {
+            Ok(out) => {
                 if self.fails > 0 {
                     post(|u| u.net_error(String::new()));
                 }
                 self.fails = 0;
-                self.auth_fails = 0;
-                if let Some(chats) = chats {
+                if out.counters_changed {
+                    post(|u| u.counters_changed());
+                }
+                if let Some(fp) = self.fp.as_mut() {
+                    fp.read_events(&mut |fp, events| crate::plugins::order_events(fp, events));
+                    crate::plugins::set_feed_active(fp.events_active());
+                }
+                if let Some(chats) = out.chats {
                     self.notify_new(&chats);
                     post(move |u| u.chats_updated(chats));
                 }
-                if let (Some(msgs), Some((_, _, gen))) = (msgs, open_q) {
+                if let (Some(msgs), Some((_, _, gen))) = (out.msgs, open_q.as_ref()) {
+                    let gen = *gen;
                     if !msgs.is_empty() {
                         if let Some(o) = self.open.as_mut() {
                             if o.gen == gen {
@@ -1134,39 +1152,18 @@ impl Worker {
                         post(move |u| u.new_messages(gen, msgs));
                     }
                 }
-                // «Смотрит лот» и статус обновляем со страницы раз в 40 секунд
-                let refresh = self.open.as_ref().map(|o| o.kind == 0 && o.page_at.elapsed() > Duration::from_secs(40)).unwrap_or(false);
-                if refresh && self.focused {
-                    self.refresh_page();
+                // "Смотрит лот" приходит в том же запросе, страницу чата заново не грузим
+                if let (Some((lot_name, lot_url)), Some(o)) = (out.panel, self.open.as_ref()) {
+                    let (gen, status) = (o.gen, o.peer_status.clone());
+                    post(move |u| u.header_refreshed(gen, status, lot_name, lot_url));
                 }
             }
             Err(e) => {
+                // растущая пауза (interval), без немедленного повтора; бан и нерабочий ключ ставят паузу в Fp
                 self.fails += 1;
-                // бан: сразу останавливаем опрос и перепроверяем раз в 20 минут.
-                // ключ не принят или сессия не действует: в первый раз ждём 2 минуты, долгая пауза после повтора
-                if e.contains("заблокирован") {
-                    self.auth_pause = Some(Instant::now() + Duration::from_secs(20 * 60));
-                } else if e.contains("golden_key") || e.contains("сессия не действует") {
-                    self.auth_fails += 1;
-                    let secs = if self.auth_fails >= 2 { 20 * 60 } else { 2 * 60 };
-                    self.auth_pause = Some(Instant::now() + Duration::from_secs(secs));
-                }
                 if self.fails >= 2 || e.contains("golden_key") || e.contains("заблокирован") || e.contains("428") {
                     post(move |u| u.net_error(e));
                 }
-            }
-        }
-    }
-
-    fn refresh_page(&mut self) {
-        let Some(o) = self.open.as_mut() else { return };
-        o.page_at = Instant::now();
-        let (id, gen) = (o.id.clone(), o.gen);
-        let mut ctx = AuthorCtx::default();
-        if let Some(fp) = self.fp.as_mut() {
-            if let Ok(p) = fp.chat_page(&id, &mut ctx) {
-                let (lot_name, lot_url, status) = (p.lot_name, p.lot_url, p.peer_status);
-                post(move |u| u.header_refreshed(gen, status, lot_name, lot_url));
             }
         }
     }

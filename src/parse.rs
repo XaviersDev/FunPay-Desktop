@@ -296,7 +296,28 @@ pub struct ChatPage {
     pub peer_avatar: String,
     pub lot_name: String,
     pub lot_url: String,
+    /// панель чата для runner ("Смотрит лот"): data-type, data-id, data-tag
+    pub panel: ChatPanel,
     pub messages: Vec<Message>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChatPanel {
+    pub kind: String,
+    pub id: String,
+    pub tag: String,
+}
+
+static S_PANEL: Lazy<Selector> = Lazy::new(|| sel(".chat-panel[data-type][data-id]"));
+static S_A: Lazy<Selector> = Lazy::new(|| sel("a[href]"));
+
+/// HTML панели чата из runner: (название лота, ссылка); пусто, если покупатель ничего не смотрит.
+pub fn parse_chat_panel(html: &str) -> (String, String) {
+    let doc = Html::parse_fragment(html);
+    doc.select(&S_A)
+        .find(|a| a.value().attr("href").map(|h| h.contains("/lots/") || h.contains("/chips/")).unwrap_or(false))
+        .map(|a| (text_of(a), a.value().attr("href").map(abs_url).unwrap_or_default()))
+        .unwrap_or_default()
 }
 
 pub fn parse_chat_page(html: &str, ctx: &mut AuthorCtx, now: NaiveDateTime) -> ChatPage {
@@ -319,6 +340,14 @@ pub fn parse_chat_page(html: &str, ctx: &mut AuthorCtx, now: NaiveDateTime) -> C
     if let Some(a) = doc.select(&S_CPU).next() {
         p.lot_name = text_of(a);
         p.lot_url = a.value().attr("href").map(abs_url).unwrap_or_default();
+    }
+    if let Some(e) = doc.select(&S_PANEL).next() {
+        let v = e.value();
+        p.panel = ChatPanel {
+            kind: v.attr("data-type").unwrap_or("").to_string(),
+            id: v.attr("data-id").unwrap_or("").to_string(),
+            tag: v.attr("data-tag").unwrap_or("").to_string(),
+        };
     }
     if !p.peer_id.is_empty() {
         ctx.names.insert(p.peer_id.clone(), (p.peer_name.clone(), p.peer_avatar.clone()));
@@ -1174,29 +1203,6 @@ pub fn parse_raise_groups(html: &str) -> Vec<RaiseGroup> {
     out
 }
 
-static S_PROMO_GAME: Lazy<Selector> = Lazy::new(|| sel(".promo-game-item"));
-static S_GAME_TITLE: Lazy<Selector> = Lazy::new(|| sel(".game-title"));
-static S_GAME_LINKS: Lazy<Selector> = Lazy::new(|| sel("ul.list-inline li a"));
-
-/// Главная страница: раздел → игра.
-pub fn parse_node_games(html: &str) -> std::collections::HashMap<String, String> {
-    let doc = Html::parse_document(html);
-    let mut map = std::collections::HashMap::new();
-    for item in doc.select(&S_PROMO_GAME) {
-        let Some(game) = item.select(&S_GAME_TITLE).next().and_then(|t| t.value().attr("data-id")).map(String::from) else { continue };
-        for a in item.select(&S_GAME_LINKS) {
-            let href = a.value().attr("href").unwrap_or("");
-            if href.contains("/lots/") || href.contains("/chips/") {
-                if let Some(id) = href.split('/').filter(|x| !x.is_empty()).last() {
-                    if id.chars().all(|c| c.is_ascii_digit()) {
-                        map.insert(id.to_string(), game.clone());
-                    }
-                }
-            }
-        }
-    }
-    map
-}
 
 /// Окно "Информация об операции": строки таблицы и ссылка на внешнюю транзакцию.
 pub fn parse_transaction_info(html: &str) -> (String, Vec<(String, String)>, String) {

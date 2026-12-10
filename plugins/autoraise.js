@@ -1,24 +1,44 @@
 // @name Авто-поднятие
 // @author FunPay Tools
-// @version 1.1
+// @version 1.2
 // @description Поднимает все ваши лоты сам. Умный режим поднимает ровно тогда, когда FunPay разрешает, по каждой игре отдельно.
 
 var S = {
     mode: fpt.storage.get("mode") || "smart",          // smart или fixed
     minutes: Number(fpt.storage.get("minutes") || 60),
     toast: fpt.storage.get("toast") === "true",
-    last: Number(fpt.storage.get("last") || 0),        // время последней попытки, мс
-    next: fpt.storage.getJson("next", {}),             // игра → когда можно снова, мс
-    results: fpt.storage.getJson("results", []),       // последние результаты по играм
+    uid: "",                                           // аккаунт, чьи сроки загружены
+    last: 0,                                           // время последней попытки, мс
+    next: {},                                          // игра → когда можно снова, мс
+    results: [],                                       // последние результаты по играм
+    fails: 0,                                          // неудачные попытки подряд
 };
+
+// сроки и результаты у каждого аккаунта свои
+function k(name) { return name + ":" + S.uid; }
+
+function loadAccount() {
+    var uid = String(fpt.funpay.userId() || "");
+    if (!uid) return false;
+    if (uid !== S.uid) {
+        S.uid = uid;
+        S.last = Number(fpt.storage.get(k("last")) || 0);
+        S.next = fpt.storage.getJson(k("next"), {});
+        S.results = fpt.storage.getJson(k("results"), []);
+        S.fails = Number(fpt.storage.get(k("fails")) || 0);
+    }
+    return true;
+}
 
 function save() {
     fpt.storage.set("mode", S.mode);
     fpt.storage.set("minutes", String(S.minutes));
     fpt.storage.set("toast", String(S.toast));
-    fpt.storage.set("last", String(S.last));
-    fpt.storage.setJson("next", S.next);
-    fpt.storage.setJson("results", S.results);
+    if (!S.uid) return;
+    fpt.storage.set(k("last"), String(S.last));
+    fpt.storage.setJson(k("next"), S.next);
+    fpt.storage.setJson(k("results"), S.results);
+    fpt.storage.set(k("fails"), String(S.fails));
 }
 
 function two(n) { return (n < 10 ? "0" : "") + n; }
@@ -30,7 +50,7 @@ function plural(n, a, b, c) {
 
 // когда пора снова
 function dueAt() {
-    if (S.mode === "fixed") return S.last + S.minutes * 60000;
+    if (S.mode === "fixed") return Math.max(S.last + S.minutes * 60000, S.next.retry || 0);
     var keys = Object.keys(S.next);
     if (!keys.length) return 0;
     var min = Infinity;
@@ -41,24 +61,34 @@ function dueAt() {
 var busy = false;
 function raise(manual) {
     if (busy) return;
+    if (!loadAccount()) {
+        if (manual) fpt.app.toast("Нет связи с аккаунтом FunPay");
+        return;
+    }
     busy = true;
     S.last = Date.now();
     fpt.app.log(manual ? "Поднимаю лоты по кнопке" : "Пора поднимать лоты");
-    // в умном режиме поднимаем только игры, у которых срок наступил, остальные не трогаем
+    // в обоих режимах пропускаем игры, у которых срок FunPay ещё не наступил
     var now = Date.now(), skip = [];
-    if (!manual && S.mode === "smart") {
+    if (!manual) {
         Object.keys(S.next).forEach(function (g) { if (/^\d+$/.test(g) && S.next[g] > now) skip.push(g); });
     }
     var res = fpt.lots.raiseAll(skip);
     busy = false;
     if (!res) {
-        fpt.app.log("Не получилось поднять лоты: " + (fpt.lastError() || "нет ответа FunPay"));
-        // пробуем снова через 5 минут, сроки остальных игр не теряем
-        S.next.retry = Date.now() + 5 * 60000;
+        S.fails++;
+        // растущая пауза: 5, 10, 20, 40, 60 минут; срок переносим и самим играм, которые пора было поднять
+        var delay = Math.min(5 * Math.pow(2, S.fails - 1), 60) * 60000;
+        var at = Date.now() + delay;
+        Object.keys(S.next).forEach(function (g) { if (S.next[g] <= now) S.next[g] = at; });
+        S.next.retry = at;
+        delete S.next.empty;
+        fpt.app.log("Не получилось поднять лоты: " + (fpt.lastError() || "нет ответа FunPay") + ". Следующая попытка в " + clock(at));
         save();
         render();
         return;
     }
+    S.fails = 0;
     var raised = 0;
     var kept = {};
     skip.forEach(function (g) { kept[g] = S.next[g]; });
@@ -87,6 +117,7 @@ function raise(manual) {
 }
 
 function tick() {
+    if (!loadAccount()) return;
     if (Date.now() >= dueAt()) raise(false);
 }
 
@@ -140,6 +171,7 @@ window.setToast = function () {
 };
 window.raiseNow = function () { raise(true); };
 
+loadAccount();
 render();
 setTimeout(tick, 8000);
 setInterval(tick, 60000);

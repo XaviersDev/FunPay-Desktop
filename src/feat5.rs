@@ -299,7 +299,8 @@ impl Ui {
         });
     }
 
-    /// Раз в несколько минут: баланс, продажи и лоты для виджетов и Discord.
+    /// Таймер раз в 5 минут: продажи для виджетов и Discord загружаем при запуске, после полуночи
+    /// и когда в runner изменились счётчики заказов; лоты для виджета раз в 30 минут.
     pub fn stats_tick(&mut self) {
         if self.demo || self.me.id.is_empty() {
             return;
@@ -309,15 +310,30 @@ impl Ui {
             (c.widgets.clone(), c.discord.clone())
         };
         let list: Vec<WidgetCfg> = if WIDGETS_ENABLED { list } else { Vec::new() };
-        let need_sales = list.iter().any(|w| w.kind == 0 || w.kind == 2) || (d.on && d.sales);
+        let need_sales = list.iter().any(|w| w.kind == 0 || w.kind == 2) || (d.on && d.sales && crate::discord::connected());
         let need_lots = list.iter().any(|w| w.kind == 3);
-        if need_sales || need_lots {
-            self.send(Cmd::Stats { lots: need_lots });
+        let key = (crate::fp::now_msk().date(), self.ext.counters_ver);
+        let sales_due = need_sales && self.ext.stats_key != Some(key) && self.ext.stats_pending != Some(key);
+        let lots_due = need_lots && self.ext.lots_at.map(|t| t.elapsed() > std::time::Duration::from_secs(30 * 60)).unwrap_or(true);
+        if sales_due || lots_due {
+            self.ext.stats_pending = Some(key);
+            if lots_due {
+                self.ext.lots_at = Some(std::time::Instant::now());
+            }
+            self.send(Cmd::Stats { lots: lots_due });
         }
     }
 
+    /// В runner изменились счётчики заказов: появился или закрылся заказ.
+    pub fn counters_changed(&mut self) {
+        self.ext.counters_ver += 1;
+        self.stats_tick();
+    }
+
     pub fn stats_loaded(&mut self, r: Result<Stats, String>) {
+        let pending = self.ext.stats_pending.take();
         let Ok(s) = r else { return };
+        self.ext.stats_key = pending;
         let now = chrono::Local::now().format("%H:%M").to_string();
         if !s.balance.is_empty() {
             self.me.balance = s.balance.clone();

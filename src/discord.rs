@@ -14,6 +14,21 @@ pub const APP_ID: &str = "1067105848813420724";
 pub fn ready() -> bool {
     !APP_ID.is_empty()
 }
+
+/// Подключены ли мы сейчас к запущенному Discord.
+static CONNECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn connected() -> bool {
+    CONNECTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn mark(on: bool) {
+    let was = CONNECTED.swap(on, std::sync::atomic::Ordering::Relaxed);
+    if on && !was {
+        // Discord запустился: сводка продаж понадобилась
+        crate::ui::post(|u| u.stats_tick());
+    }
+}
 const LOGO: &str = "https://funpay.tools/assets/logo.png";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +77,7 @@ pub fn set(a: Option<Act>) {
                         if let Some(mut c) = conn.take() {
                             let _ = send(&mut c, 1, &activity_cmd(None));
                         }
+                        mark(false);
                         status(&mut said, "");
                         continue;
                     };
@@ -73,12 +89,14 @@ pub fn set(a: Option<Act>) {
                         conn = connect();
                         dirty = true;
                         if conn.is_none() {
+                            mark(false);
                             status(&mut said, "Discord не найден. Как только он запустится на этом компьютере, статус появится сам.");
                             continue;
                         }
                     }
                     if dirty {
                         let ok = conn.as_mut().map(|c| send(c, 1, &activity_cmd(Some(&a))).is_ok()).unwrap_or(false);
+                        mark(ok);
                         if ok {
                             dirty = false;
                             status(&mut said, "Статус виден в вашем профиле Discord.");

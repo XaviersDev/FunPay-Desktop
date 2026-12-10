@@ -144,7 +144,7 @@ window.window = globalThis;
         getMy: function () { return val("lots.getMy", [], []); },
         getFields: function (id) { return val("lots.getFields", [String(id)], null); },
         save: function (id, fields) { return ok("lots.save", [String(id), fields]) === true; },
-        raiseAll: function () { return val("lots.raiseAll", [], null); },
+        raiseAll: function (skip) { return val("lots.raiseAll", [skip || []], null); },
         toggle: function (id, on) { return ok("lots.toggle", [String(id), !!on]) === true; },
         delete: function (id) { return ok("lots.delete", [String(id)]) === true; },
         changePrice: function (id, price) { return ok("lots.changePrice", [String(id), String(price)]) === true; },

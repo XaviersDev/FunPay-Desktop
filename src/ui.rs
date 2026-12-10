@@ -119,6 +119,13 @@ pub struct Ext {
     pub dnd_replied: Vec<String>,
     pub stats_gen: u64,
     pub txn_gen: u64,
+    /// сводка продаж уже загружена для (дня, версии счётчиков заказов)
+    pub stats_key: Option<(chrono::NaiveDate, u64)>,
+    pub stats_pending: Option<(chrono::NaiveDate, u64)>,
+    /// счётчики заказов в runner менялись столько раз
+    pub counters_ver: u64,
+    /// когда последний раз считали лоты для виджета
+    pub lots_at: Option<std::time::Instant>,
     /// продаж за сегодня (для статуса в Discord)
     pub sales_today: Option<usize>,
     /// когда начался статус в Discord, секунды

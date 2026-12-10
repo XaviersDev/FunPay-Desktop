@@ -64,6 +64,9 @@ mod imp {
                     // Два имени по очереди: прошлое приватное окно точно уже закрыто.
                     let n = LOGIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2;
                     b = b.with_incognito(true).with_profile_name(format!("fptlogin{n}"));
+                } else {
+                    // вкладки с куками аккаунта представляются сайту так же, как запросы программы
+                    b = b.with_user_agent(crate::fp::ua());
                 }
                 b.with_url("about:blank")
                     .with_visible(false)

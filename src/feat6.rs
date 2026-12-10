@@ -278,15 +278,28 @@ impl Ui {
                     }
                     c.scheduled.retain(|x| x.id != id);
                 }
+                Err(e) if crate::fp::is_maybe_sent(e) => {
+                    // ответа не было, а проверить чат не вышло: сообщение могло уйти, второй раз не шлём
+                    if let Some(x) = c.scheduled.iter().find(|x| x.id == id) {
+                        note = Some(format!("Отложенное сообщение в чат {}: {e}", x.name));
+                    }
+                    c.scheduled.retain(|x| x.id != id);
+                }
                 Err(e) => {
-                    let net = e.contains("связ") || e.contains("сет") || e.contains("ответил вовремя") || e.contains("Нет входа") || e.to_lowercase().contains("timeout");
+                    let net = e.contains("связ") || e.contains("сет") || e.contains("ответил вовремя") || e.contains("Нет входа") || e.contains("пауз") || e.contains("HTTP 5") || e.contains("HTTP 429") || e.to_lowercase().contains("timeout");
+                    let now = chrono::Utc::now().timestamp();
                     if let Some(x) = c.scheduled.iter_mut().find(|x| x.id == id) {
                         x.tries += 1;
                         x.error = if net { "нет связи".into() } else { e.clone() };
-                        // FunPay отказал несколько раз подряд: дальше не пробуем
-                        if !net && x.tries >= 5 {
+                        if net {
+                            // запрос не дошёл: следующая попытка через растущую паузу, а не каждые 15 секунд
+                            x.at = now + (15i64 << x.tries.min(6)).min(600);
+                        } else if x.tries >= 3 || e.contains("длин") {
+                            // FunPay отказал: текст сам по себе не проходит, дальше не пробуем
                             note = Some(format!("Не отправилось отложенное сообщение в чат {}: {e}", x.name));
                             x.at = i64::MAX;
+                        } else {
+                            x.at = now + 60;
                         }
                     }
                 }
